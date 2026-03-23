@@ -36,6 +36,10 @@ pub struct Gradient2 {
     long_rtt_factor: f64,
 
     // Short-term RTT (last observed).
+    // oh okay, the short-term rtt really is short, i expected a more aggressive exponential decay, not plain "we look only at one request"
+    // isn't that a bit too aggressive with workloads where there can be ""large"" differences between tasks? I feel like dialing the tolerance then can be hard, having it too high means you never back off, but having it too low means you keep backing off because of one-offs
+    // or maybe the smoothing is enough that this isn't an issue?
+    // i'd be curious of simulations with a big std-dev
     last_rtt_ns: f64,
 }
 
@@ -54,12 +58,14 @@ impl Default for Gradient2 {
 
 impl Algorithm for Gradient2 {
     fn max_concurrency(&self) -> usize {
+        // min_limit should be enforced >= 1 in the builder, then we don't need max here
         (self.estimated_limit as usize)
             .clamp(self.min_limit, self.max_limit)
             .max(1)
     }
 
     fn update(&mut self, rtt: Duration, num_inflight: usize, _is_error: bool, is_canceled: bool) {
+        // i think we shouldn't discard all canceled calls, though we shouldn't count them all either (same reason as in AIMD, though in AIMD it's easy to know when to count and when not to)
         if is_canceled {
             return;
         }
@@ -68,8 +74,6 @@ impl Algorithm for Gradient2 {
         if rtt_ns <= 0.0 {
             return;
         }
-
-        let limit = self.estimated_limit as usize;
 
         // Update short-term RTT.
         self.last_rtt_ns = rtt_ns;
@@ -86,9 +90,12 @@ impl Algorithm for Gradient2 {
 
         // If long RTT has drifted far above short RTT, pull it down to accelerate
         // recovery after sustained load.
+        // nit: i think this idea can be dangerous if a good fraction of requests are substentially quicker than the average, though 0.95 is conservative enough that i don't think it's an issue with those parameters. This behavior should be documented alongside other formulas on the struct doc.
         if self.long_rtt_ns / self.last_rtt_ns > 2.0 {
             self.long_rtt_ns *= 0.95;
         }
+
+        let limit = self.estimated_limit as usize;
 
         // Don't adjust when system is lightly loaded — signal is unreliable.
         if num_inflight * 2 < limit {
@@ -100,6 +107,12 @@ impl Algorithm for Gradient2 {
         let gradient = (self.rtt_tolerance * self.long_rtt_ns / self.last_rtt_ns).clamp(0.5, 1.0);
 
         let queue_size = (self.queue_size)(limit);
+        // limit * 0.5 + f(limit) > limit
+        // 0.5 + f(limit)/limit > 1
+        // f(limit)/limit > 0.5
+        // 
+        // if f(limit)/limit can be > 0.5, we can have guaranteed grow even under load
+        // this never happens under f=log10. Could be worth documenting in Gradient2Builder::queue_size
         let new_limit = gradient * self.estimated_limit + queue_size as f64;
 
         // Apply smoothing, then clamp to bounds.
@@ -109,6 +122,8 @@ impl Algorithm for Gradient2 {
     }
 }
 
+// is there a rational for this method? it feels a bit magical that log10 would be something good, why not log2, ln, sqrt, or even the identify function?
+// update: 3 of these are excluded by the f(limit)/limit < 0.5 criterion
 fn log10_queue_size(limit: usize) -> usize {
     std::cmp::max(1, (limit as f64).log10().ceil() as usize)
 }
@@ -176,6 +191,7 @@ impl Gradient2Builder {
     /// Lower values make the limit more stable but slower to react.
     /// Higher values make the limit more responsive but noisier.
     pub fn smoothing(mut self, smoothing: f64) -> Self {
+        // this isn't checked to be reasonably bounded
         self.smoothing = smoothing;
         self
     }
@@ -190,6 +206,7 @@ impl Gradient2Builder {
     ///
     /// Panics if `tolerance` is less than 1.0.
     pub fn rtt_tolerance(mut self, tolerance: f64) -> Self {
+        // maybe this should fail in self.build() ?
         assert!(tolerance >= 1.0, "rtt_tolerance must be >= 1.0");
         self.rtt_tolerance = tolerance;
         self

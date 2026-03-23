@@ -41,13 +41,11 @@ impl<A: Algorithm> Controller<A> {
     fn resize(&mut self) {
         let new_max_permits = self.algorithm.max_concurrency();
 
+        let previous_concurrency_limit = self.max_permits;
         match new_max_permits.cmp(&self.max_permits) {
             Ordering::Greater => {
-                #[cfg(feature = "tracing")]
-                let previous_concurrency_limit = self.max_permits;
-
                 self.semaphore
-                    .add_permits(new_max_permits - self.max_permits);
+                    .add_permits(new_max_permits - previous_concurrency_limit);
                 self.max_permits = new_max_permits;
 
                 #[cfg(feature = "tracing")]
@@ -57,11 +55,13 @@ impl<A: Algorithm> Controller<A> {
                 );
             }
             Ordering::Less => {
-                #[cfg(feature = "tracing")]
-                let previous_concurrency_limit = self.max_permits;
-
-                let excess_permits = self.max_permits - new_max_permits;
+                let excess_permits = previous_concurrency_limit - new_max_permits;
                 let forgotten_permits = self.semaphore.forget_permits(excess_permits);
+                // i feel like in a contended system, this might never forget more than
+                // a single permit at a time, even when we would want to backoff much
+                // more. There might be an argument for something akin to
+                // `spawn(async {semaphore.acquire_many(excess_permits).await?.forget()})`
+                // maybe not always but when we couldn't forget more than some fraction of what we wanted to
                 self.max_permits -= forgotten_permits;
 
                 #[cfg(feature = "tracing")]

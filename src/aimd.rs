@@ -46,10 +46,12 @@ impl Default for Aimd {
 
 impl Algorithm for Aimd {
     fn max_concurrency(&self) -> usize {
+        // this is redundant with update
         (self.estimated_limit as usize).clamp(self.min_limit, self.max_limit)
     }
 
     fn update(&mut self, rtt: Duration, num_inflight: usize, is_error: bool, is_canceled: bool) {
+        // if it's cancelled, but it also is longer than timeout, maybe it should count as an error? in fact, if it's slow enough, there is a good chance it's going to be cancelled and not return an error.
         if is_canceled {
             return;
         }
@@ -81,6 +83,7 @@ impl Algorithm for Aimd {
 /// | `max_limit` | 200 |
 /// | `backoff_ratio` | 0.9 |
 /// | `timeout` | 5 seconds |
+// i think there are macros to automate creating that kind of builder
 pub struct AimdBuilder {
     initial_limit: usize,
     min_limit: usize,
